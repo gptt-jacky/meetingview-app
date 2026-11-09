@@ -61,8 +61,14 @@
            重複預約確認只留一句；沒有會議室時延長失敗寫「日曆沒有延長」；讀不到成員名單的提示改寫；
            會議室標籤和已經放好的標籤（+N）留 3px 間隙；選單很高時放大的那間往上挪，底部不被選單蓋住；
            小 iPhone 橫拿首頁：會議的時間、人數併到名稱同一行，「開始前」提示排成一列（不捲就看得完 3 場）
+     v6.7（11/3）：同一場日曆會議不會被兩支手機重複錄（需要後端 v0.22 的 recStart；舊後端照常錄）：按開始**不等後端**、跟以前一樣馬上錄，
+           開始後在背景登記；清單已經顯示別支手機正在錄或錄過這場 → 按開始先問一次（「還是要錄」「返回」）；
+           背景登記才發現別支手機也在錄 → 提示「其他手機也在錄這場」（可以丟掉錄音）；前綴和別支手機同一分鐘同名 → 第一段存檔前自動換前綴
+           （段落不會被當成重送丟掉；換前綴在同一段同步程式裡做完，跟存第一段不會交錯）；整場沒錄到聲音、登記途中丟掉錄音 → 取消登記；
+           完成檔帶 device，登記一直沒成功時（開始錄時離線）後端靠它補登記「已錄過」；
+           今天的會議清單標「其他手機錄音中」「其他手機已錄過」（不鎖住，按了才問）；範例版 ?fake=1&otherrec=1 模擬第一場有其他手機在錄
      放在公開的 GitHub Pages：不能寫死任何網址、key、email、會議內容
-     最後更新: 2026/10/29 -->
+     最後更新: 2026/11/3 -->
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
@@ -865,10 +871,20 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   </div>
 </div>
 
+<!-- v6.7：別支手機正在錄或錄過這場 → 先問一次（不擋：可以還是要錄） -->
+<div class="sheet action" id="dupRecConfirm" hidden>
+  <div class="panel action">
+    <div class="group">
+      <div class="t"><b id="dupRecTitle" style="color:var(--fg);font-size:15px"></b><span id="dupRecText" style="display:block;margin-top:4px"></span></div>
+      <button class="bold" id="btnDupRecGo">還是要錄</button></div>
+    <div class="group"><button id="btnDupRecBack">返回</button></div>
+  </div>
+</div>
+
 <script>
 (function () {
   "use strict";
-  const VERSION = "record v6.6.2（10/29）";
+  const VERSION = "record v6.7（11/3）";
   const $ = (id) => document.getElementById(id);
   const pad = (n) => String(n).padStart(2, "0");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1024,7 +1040,9 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   //     每次開頁有一筆「這支手機訂的」範例預約：明天 15:00–16:00 會議室 D（看「我在這間的預約」）
   //   todayfull（v6.3）：會議室 E 今天整天有人（看預約自動切到明天的提示）
   //   extendEvent（v6.4）：照後端 v0.21 延長 fakeBooked 那場（後面有預約就到那時、緊接著回 roomBusy）；rooms、todayEvents 的 fresh 不用處理
-  const FAKE_KIND = { todayEvents: "events", members: "members", createEvent: "event", complete: "complete", cancel: "cancel", rooms: "rooms" };
+  const FAKE_KIND = { todayEvents: "events", members: "members", createEvent: "event", complete: "complete", cancel: "cancel", rooms: "rooms", recStart: "recstart" };
+  //   recStart（v6.7）：照後端 v0.22 登記（別支手機正在錄／錄過回 conflict）｜recstart-old 舊後端｜recstart-slow 一直不回｜recstart-fail 連線失敗
+  //     ?otherrec=1：第一場進行中的會議有其他手機在錄（?otherrec=done：已錄過）
   function fakeMode(action) {
     const m = { base: "1" };
     cfg.fake().split(",").forEach((t) => {
@@ -1151,6 +1169,26 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 
   const fakeTries = {};
   const fakeCancelled = new Set(); // 假後端：取消過的前綴
+  // v6.7 假後端的錄音登記（同後端 v0.22）：eventId → [{ p, d, at, st }]；?otherrec=1 第一場進行中的會議有「其他手機」在錄
+  const fakeRec = {};
+  if (params.has("otherrec")) fakeRec["fake-ev-now"] = [{ p: "fake-other", d: "fakeothr", at: new Date(Date.now() - 3 * MIN).toISOString(), st: params.get("otherrec") === "done" ? "done" : "rec" }];
+  function fakeRecState(id) {
+    const list = (fakeRec[id] || []).filter((x) => x.st === "done" || Date.now() - Date.parse(x.at) < 4 * 60 * MIN);
+    if (!list.length) return undefined;
+    const done = list.filter((x) => x.st === "done"), pick = (done.length ? done : list).slice().sort((a, b) => (a.at < b.at ? 1 : -1))[0];
+    return { state: pick.st === "done" ? "done" : "recording", at: pick.at, dev: pick.d };
+  }
+  function fakeRecStateOf(list) {
+    const l = list.filter((x) => x.st === "done" || Date.now() - Date.parse(x.at) < 4 * 60 * MIN);
+    if (!l.length) return null;
+    const done = l.filter((x) => x.st === "done"), pick = (done.length ? done : l).slice().sort((a, b) => (a.at < b.at ? 1 : -1))[0];
+    return { state: pick.st === "done" ? "done" : "recording", at: pick.at };
+  }
+  function fakeRecMark(prefix, st, eventId, device) {
+    let found = false;
+    Object.keys(fakeRec).forEach((id) => { fakeRec[id] = fakeRec[id].filter((x) => st || x.p !== prefix); if (st) fakeRec[id].forEach((x) => { if (x.p === prefix) { x.st = st; found = true; } }); });
+    if (st === "done" && !found && eventId) (fakeRec[eventId] = fakeRec[eventId] || []).push({ p: prefix, d: String(device || ""), at: new Date().toISOString(), st: "done" });
+  }
   window.__mvFakeLog = [];
   function fakeFetch(body, signal) {
     const mode = fakeMode(body.action);
@@ -1172,7 +1210,21 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
         if ((body.action === "upload" || body.action === "complete") && fakeCancelled.has(prefixOfName(body.name))) {
           r.cancelled = true; return reply(200, r);
         }
+        if (body.action === "recStart") { // v6.7 同後端 v0.22；recstart-old 舊後端
+          if (mode === "old") return reply(200, { ok: false, error: "不認得的 action：recStart", action: body.action });
+          if (body.drop) { fakeRecMark(body.prefix, null); r.dropped = true; return reply(200, r); }
+          const list = fakeRec[body.eventId] || [], others = list.filter((x) => x.d !== body.device);
+          const taken = others.map((x) => x.p);
+          if (list.some((x) => x.p === body.prefix && (x.d === body.device || !x.d))) { r.again = true; r.taken = taken; return reply(200, r); }
+          const live = others.length ? fakeRecStateOf(others) : null;
+          if (live && !body.force) { r.conflict = { state: live.state, at: live.at }; return reply(200, r); }
+          if (taken.includes(body.prefix)) { r.clash = true; r.taken = taken; return reply(200, r); }
+          (fakeRec[body.eventId] = list).push({ p: body.prefix, d: body.device, at: new Date().toISOString(), st: "rec" });
+          r.taken = taken; return reply(200, r);
+        }
+        if (body.action === "complete") fakeRecMark(prefixOfName(body.name), "done", body.content && body.content.calendarEventId, body.device);
         if (body.action === "cancel") {
+          fakeRecMark(body.prefix, null);
           if (mode === "old") return reply(200, { ok: false, error: "不認得的 action：cancel", action: body.action });
           const up = new Set(window.__mvFakeLog.filter((e) => e.action === "upload" && e.ok && e.t < Date.now() - 900 && prefixOfName(e.name) === body.prefix).map((e) => e.name));
           fakeCancelled.add(body.prefix);
@@ -1248,7 +1300,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
         } else if (body.action === "todayEvents") {
           if (body.date && !(fakeDays(body.date) >= 0 && fakeDays(body.date) <= 7)) return reply(200, { ok: false, error: "只能查今天和前 7 天的會議", action: body.action });
           r.events = mode === "empty" ? [] : fakeEvents(body.date).concat(fakeBooked.filter((b) => b.book && ymd(new Date(b.ev.start)) === (body.date || today()))
-            .map((b) => ({ id: "fake-event-" + String(b.req).slice(-6), title: b.ev.title, start: b.ev.start, end: b.ev.end, guests: b.ev.count })));
+            .map((b) => ({ id: "fake-event-" + String(b.req).slice(-6), title: b.ev.title, start: b.ev.start, end: b.ev.end, guests: b.ev.count })))
+            .map((e) => (fakeRecState(e.id) ? Object.assign({}, e, { rec: fakeRecState(e.id) }) : e)); // v6.7
           r.now = new Date().toISOString();
         }
         else if (body.action === "members") r.members = FAKE_MEMBERS;
@@ -1406,7 +1459,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
         body = rec.kind === "segment"
           ? { action: "upload", name: rec.name, mimeType: rec.mimeType, data: await toBase64(rec.blob) }
           : rec.kind === "cancel" ? { action: "cancel", prefix: rec.prefix }
-          : { action: "complete", name: rec.name, content: rec.content };
+          : { action: "complete", name: rec.name, content: rec.content, device: myDevice() }; // v6.7：登記一直沒成功時，後端靠這個補登記「已錄過」
       } catch (e) {
         v = { fail: "讀取失敗：" + e.message };
       }
@@ -1782,7 +1835,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     if (fresh) body.fresh = true;
     const v = await request(body, EVENT_RETRY_WAIT, null, "讀取行事曆");
     if (v.ok) {
-      events = v.r.events.map((e) => ({ id: String(e.id), title: String(e.title || "（沒有標題）"), start: Date.parse(e.start), end: Date.parse(e.end), guests: typeof e.guests === "number" ? e.guests : null }))
+      events = v.r.events.map((e) => ({ id: String(e.id), title: String(e.title || "（沒有標題）"), start: Date.parse(e.start), end: Date.parse(e.end), guests: typeof e.guests === "number" ? e.guests : null,
+        rec: e.rec && typeof e.rec === "object" ? { state: e.rec.state === "done" ? "done" : "recording", at: Date.parse(e.rec.at), dev: String(e.rec.dev || "") } : null })) // v6.7 後端 v0.22
         .filter((e) => e.id && isFinite(e.start) && isFinite(e.end));
       evState = "ok"; evFailed = false; evRetryN = 0; evRetryAt = 0;
       log("今天的會議 " + events.length + " 場（" + why + "）");
@@ -1830,6 +1884,19 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   const endingIds = () => Array.from(meetings.values()).filter((m) => m !== meeting && m.end && m.eventId && !m.noAudio && !m.cancelled).map((m) => m.eventId);
   const isDone = (e) => doneIds().includes(e.id) || endingIds().includes(e.id);
   const DONE_HINT = "這場已經錄過了";
+  // v6.7 這支手機的代碼（重複錄音登記用；8 碼亂數，範例版另外一個）
+  function myDevice() {
+    let d = lsGet("mv_device");
+    if (!/^[a-z0-9]{8}$/.test(d)) { d = Array.from({ length: 8 }, () => "abcdefghijkmnpqrstuvwxyz23456789"[Math.floor(Math.random() * 32)]).join(""); lsSet("mv_device", d); }
+    return d;
+  }
+  // 別支手機的登記：錄過了 → "done"；正在錄（會議結束 60 分鐘內才算）→ "recording"；沒有 → ""
+  function otherRec(e) {
+    const r = e && e.rec;
+    if (!r || r.dev === myDevice()) return "";
+    if (r.state === "done") return "done";
+    return Date.now() < e.end + 60 * MIN ? "recording" : "";
+  }
   function evButton(e, c, sel, onPick) {
     const done = isDone(e);
     const b = el("button", "ev " + c + (done ? " done" : "") + (sel && !done ? " sel" : ""));
@@ -1840,7 +1907,9 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     const sub = el("span", "sub");
     sub.append(el("span", "mono", "到 " + HM(e.end)));
     if (typeof e.guests === "number" && e.guests > 0) sub.append(el("span", "", e.guests + " 人"));
+    const other = !done && otherRec(e); // v6.7 別支手機正在錄或錄過（不鎖住，按開始才問）
     if (done) sub.append(el("span", "tag done", "已完成"));
+    else if (other) sub.append(el("span", "tag " + (other === "done" ? "done" : "soon"), other === "done" ? "其他手機已錄過" : "其他手機錄音中"));
     else if (EV_TAG[c]) sub.append(el("span", "tag " + c, EV_TAG[c]));
     b.append(sub, svgIcon("i-check", "ico ck"));
     // 已完成的不能再選：點了只提示
@@ -2324,6 +2393,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
       log("會議結束：" + m.name + "，共 " + m.segments + " 段（" + REASON[m.endReason] + "）");
     } else {
       m.noAudio = true;
+      if (m.eventId && !m.quick) recDrop(m); // v6.7
       histPut(m.prefix, { st: "none" });
       await store.del(completeName(m));
       rows.delete(completeName(m));
@@ -2410,9 +2480,9 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     $("segInfo").hidden = !up;
   }
 
-  function uniqueName(d, name) {
+  function uniqueName(d, name, taken) {
     let n = name, i = 2;
-    while (meetings.has(prefixOf(d, n)) || rows.has(prefixOf(d, n) + "_完成.json") || rows.has(cancelName(prefixOf(d, n)))) n = name + "-" + i++;
+    while (meetings.has(prefixOf(d, n)) || rows.has(prefixOf(d, n) + "_完成.json") || rows.has(cancelName(prefixOf(d, n))) || (taken && taken.includes(prefixOf(d, n)))) n = name + "-" + i++; // v6.7 taken＝別支手機用過的前綴
     return n;
   }
   // t：{ name, ev }（日曆活動）｜{ name, quick: { memberIds } }｜{ name }（沒有日曆）
@@ -2448,11 +2518,17 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     renderEventMsg(); tick(); renderUploads();
   }
 
-  async function startMeeting(t) {
+  async function startMeeting(t, opt) {
+    opt = opt || {};
     $("startMsg").textContent = "";
     if (recBusy) return;
     if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices) {
       $("startMsg").textContent = "這個瀏覽器不能錄音（" + VERSION + "）"; return;
+    }
+    // v6.7 清單已經顯示別支手機正在錄或錄過這場 → 先問（不等後端；平常沒有別支手機時完全照舊）
+    if (t.ev && !t.quick && !opt.force) {
+      const ev = (events && events.find((e) => e.id === t.ev.id)) || t.ev, o = otherRec(ev);
+      if (o) { askDupRec(t, { state: o, at: ev.rec.at }); return; }
     }
     let resumeP;
     try { resumeP = ensureAudio(); } catch (e) { $("startMsg").textContent = "音訊無法啟動：" + e.message; return; }
@@ -2484,6 +2560,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     try { await ensureMic(); } catch (e) { fail("拿不到麥克風：", e); return; }
     const m = newMeeting(t, quick);
     await saveComplete(m);
+    if (t.ev && !t.quick) recRegister(m, !!opt.force); // v6.7 背景登記，不等
     meeting = m; lastTouch = Date.now();
     log("開始錄音：" + m.prefix + "（" + VERSION + "，每段 " + SEG_MS / 1000 + " 秒，放大 " + (GAIN_Q ? "固定 ×" + GAIN : "自動，從 ×" + GAIN + " 開始") + "，" + micInfo.label + " " + chText(micInfo) +
       "，AudioContext " + audioCtx.state + (m.eventId ? "，日曆 " + HM(m.evStart) + "–" + HM(m.evEnd) : m.quick ? "，臨時會議" : "，沒有日曆") + "）");
@@ -2493,6 +2570,77 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     showRecUI();
     recBusy = false; updateStartBtn(); $("btnQuick").disabled = false;
   }
+
+  // ---------- v6.7 同一場不要被兩支手機重複錄 ----------
+  // 開始錄之後在背景登記 { eventId, prefix, device }（錄音不等它）：
+  //   conflict（別支手機正在錄或錄過）→ 提示「其他手機也在錄這場」（可以丟掉錄音），再帶 force 登記，讓第三支手機看得到
+  //   clash（前綴和別支手機同一分鐘同名）→ 第一段存檔前換前綴（避開 taken）再登記；同名的段落會被後端當成重送丟掉
+  //   斷線 → 帶 force 再試（10、30、60 秒）；舊後端「不認得的 action」→ 不登記
+  async function recRegister(m, force) {
+    for (let round = 0; round < 4; round++) {
+      if (m.cancelled || m.noAudio) return;
+      const body = { action: "recStart", eventId: m.eventId, prefix: m.prefix, device: myDevice() };
+      if (force) body.force = true;
+      const v = await request(body, force ? [10, 30, 60] : [], null, "登記錄音：" + m.prefix, () => m.cancelled || m.noAudio);
+      if ((m.cancelled || m.noAudio) && v.ok) { recDrop(m); return; } // 登記途中丟掉了：已經登記上的要取消
+      if (v.reject) { log("後端沒有登記（" + v.reject + "）"); return; }
+      if (v.fail) { if (force) { log("登記錄音失敗：" + v.fail); return; } force = true; continue; }
+      if (v.r.conflict) {
+        const c = v.r.conflict, ev = events && events.find((e) => e.id === m.eventId);
+        const stale = c.state !== "done" && ev && Date.now() > ev.end + 60 * MIN; // 清單也不標（跟 otherRec 一致）
+        log("登記錄音：別支手機" + (c.state === "done" ? "錄過" : "正在錄") + "這場" + (stale ? "（會議已結束超過 60 分鐘，不提示）" : ""));
+        if (!stale && m === meeting && !m.end) dupToast(c);
+        force = true; continue;
+      }
+      if (v.r.clash) {
+        const taken = Array.isArray(v.r.taken) ? v.r.taken.map(String) : [], d = new Date(m.start);
+        if (!(await renamePrefix(m, prefixOf(d, uniqueName(d, cleanName(m.name) || "會議", taken))))) return;
+        force = true; continue;
+      }
+      if (force) log("登記錄音：" + m.prefix);
+      return;
+    }
+  }
+  // 換前綴：只在還沒存過任何一段時換（第一段 20 分鐘後才存，背景登記幾秒內就回來）
+  // 檢查和改前綴要在同一段同步程式裡做完、最後才 await：saveSegment 也是同步算檔名＋segments++，這樣不會一半舊前綴一半新前綴
+  async function renamePrefix(m, np) {
+    const old = m.prefix;
+    if (m.segments > 0 || m.end || m.cancelled || np === old) { log("前綴和別支手機同名，但已經存過段落，不能換：" + old); return false; }
+    const oldComplete = completeName(m), oldSeg = cur && cur.m === m ? segName(cur) : "";
+    meetings.delete(old); m.prefix = np; meetings.set(np, m);
+    if (oldSeg) { rows.delete(oldSeg); rows.set(segName(cur), "錄音中"); }
+    const all = histAll(), h = all.find((x) => x.p === old);
+    if (h) { h.p = np; lsSet(HIST_KEY, JSON.stringify(all)); }
+    await store.del(oldComplete);
+    await saveComplete(m);
+    rows.forEach((st, name) => { if (prefixOfName(name) === old) rows.delete(name); }); // 設定頁的檔案清單不留舊前綴
+    renderUploads(); renderRecent();
+    log("前綴和別支手機同名（同一分鐘），換成：" + np);
+    return true;
+  }
+  function dupToast(c) {
+    toast(c.state === "done" ? "其他手機已經錄過這場" : "其他手機也在錄這場", true, "",
+      { label: "丟掉錄音", ms: 15000, fn: () => { if (meeting) $("btnCancelMeeting").click(); } });
+  }
+  // 整場沒錄到聲音：取消登記（別支手機不會被誤問）
+  function recDrop(m) {
+    request({ action: "recStart", drop: true, eventId: m.eventId, prefix: m.prefix, device: myDevice() }, [10, 30], null, "取消登記：" + m.prefix);
+  }
+  let dupPending = null;
+  function askDupRec(t, c) {
+    dupPending = { name: t.name, ev: t.ev };
+    const when = typeof c.at === "number" ? c.at : Date.parse(c.at);
+    $("dupRecTitle").textContent = c.state === "done" ? "這場已經錄過了（其他手機）" : "這場" + (isFinite(when) ? " " + HM(when) + " 起" : "") + "已經有其他手機在錄";
+    $("dupRecText").textContent = "「" + t.name + "」再錄一份會多一份會議記錄";
+    $("dupRecConfirm").hidden = false;
+    log("別支手機" + (c.state === "done" ? "錄過" : "正在錄") + "這場，先確認：" + t.name);
+    loadEvents("重複錄音", true); // 清單標出「其他手機錄音中」
+  }
+  const closeDupRec = () => { dupPending = null; $("dupRecConfirm").hidden = true; };
+  // 按「還是要錄」那一下直接呼叫 startMeeting（中間不能 await：iPhone 要在點擊當下開音訊）
+  $("btnDupRecGo").addEventListener("click", () => { const t = dupPending; closeDupRec(); if (t) startMeeting(t, { force: true }); });
+  $("btnDupRecBack").addEventListener("click", () => { if (dupPending) log("不錄（別支手機在錄或錄過）：" + dupPending.name); closeDupRec(); });
+  $("dupRecConfirm").addEventListener("click", (e) => { if (e.target === $("dupRecConfirm")) closeDupRec(); });
 
   // 停掉錄音（結束、自動結束共用）：最後一段存好後才關麥克風
   function stopRecording(busyTitle) {
