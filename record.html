@@ -67,6 +67,10 @@
            （段落不會被當成重送丟掉；換前綴在同一段同步程式裡做完，跟存第一段不會交錯）；整場沒錄到聲音、登記途中丟掉錄音 → 取消登記；
            完成檔帶 device，登記一直沒成功時（開始錄時離線）後端靠它補登記「已錄過」；
            今天的會議清單標「其他手機錄音中」「其他手機已錄過」（不鎖住，按了才問）；範例版 ?fake=1&otherrec=1 模擬第一場有其他手機在錄
+     v6.8（11/9）：上傳錄音檔的漏洞（Jacky 11/9：沒有與會者就不知道是誰）：選「沒有在日曆上」要選與會人員（至少 1 人，預設上次勾的人；
+           沿用臨時會議的選人清單），完成檔帶 memberIds，後端 v0.23 補成與會者（舊後端會忽略，跟以前一樣沒有與會者）；
+           選的日曆會議已經有其他手機錄過或正在錄 → 先問一次（「還是要上傳」「返回」），不然會多一份會議記錄、多寄一封；
+           「確認上傳」那一步列出與會者（日曆會議寫人數），自動猜錯場次比較容易發現；修正那一步的會議名稱顯示成「[object HTMLElement]」（v5.1 起的錯誤）
      放在公開的 GitHub Pages：不能寫死任何網址、key、email、會議內容
      最後更新: 2026/11/3 -->
 <html lang="zh-Hant-TW">
@@ -443,6 +447,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 .mem-ctl { display: grid; gap: 12px; }
 #cancelText b { display: block; color: var(--fg); font-size: 15px; } #cancelText span { display: block; margin-top: 4px; }
 #quickSheet.bk1 .mem-part, #quickSheet.bk2 #bkBox, #quickSheet.bk2 #qNameBox { display: none !important; }
+#quickSheet.pk #bkBox, #quickSheet.pk #qNameBox { display: none !important; } /* v6.8 上傳錄音檔只選人 */
+#fileMPeopleBox .btn { margin-top: 4px; }
 .mine-btn { font-size: 15px; white-space: nowrap; }
 .mine-btn .badge { display: inline-block; min-width: 20px; height: 20px; margin-left: 4px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; line-height: 20px; text-align: center; vertical-align: 1px; }
 #qCount.muted { color: var(--muted); }
@@ -780,6 +786,9 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
           <label class="field">會議名稱<input type="text" id="fileMName" maxlength="60" autocomplete="off"></label>
           <label class="field">日期<input type="date" id="fileMDate"></label>
           <label class="field">開始時間<input type="time" id="fileMTime"></label>
+          <div class="field" id="fileMPeopleBox" style="display:grid;gap:2px;font-size:13px;color:var(--muted);padding:10px 16px">與會人員
+            <span id="fileMPeopleTxt" style="font-size:15px;color:var(--fg)"></span>
+            <button class="btn plain" type="button" id="fileMPeople">選擇與會人員</button></div>
         </div>
       </div>
     </div>
@@ -884,7 +893,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 <script>
 (function () {
   "use strict";
-  const VERSION = "record v6.7（11/3）";
+  const VERSION = "record v6.8（11/9）";
   const $ = (id) => document.getElementById(id);
   const pad = (n) => String(n).padStart(2, "0");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2053,6 +2062,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   function renderCount() {
     const n = pickedIds().length;
     $("qCount").textContent = "已選 " + n + " 人"; $("qCount").className = n ? "muted" : "warn";
+    if (pk) { $("qStart").disabled = !n; $("qStart").textContent = n ? "完成（已選 " + n + " 人）" : "請勾選與會人員"; return; } // v6.8
     if (bk) { bkButton(); return; } // v6.1 預約模式：主按鈕寫預約的時段
     // v6.4：預約模式會停用主按鈕（讀取中、沒勾人、預約中），回到臨時會議要恢復，不然按不下去（10/28 Jacky：先開預約、再開臨時會議就按不了）
     $("qStart").disabled = false;
@@ -2088,7 +2098,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     box.hidden = !shown.length;
     let msg = "", cls = "warn";
     if (!list.length) {
-      msg = memState === "loading" ? "讀取成員名單中…" : "讀不到成員名單" + (memErr ? "（" + memErr + "）" : "") + (bk ? "：預約要選人，請稍後再試" : "：不選人也可以直接按開始錄音");
+      msg = memState === "loading" ? "讀取成員名單中…" : "讀不到成員名單" + (memErr ? "（" + memErr + "）" : "") + (bk ? "：預約要選人，請稍後再試" : pk ? "：請稍後再試" : "：不選人也可以直接按開始錄音");
       cls = memState === "loading" ? "" : "ng";
     } else if (memState === "stale") msg = "更新名單失敗，用手機上次的名單";
     else if (!shown.length) msg = q ? "找不到「" + q + "」" : "這裡沒有人";
@@ -2101,6 +2111,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   // room（v6.0）：從會議室的「在這裡開臨時會議」來的 { key, name, until }；從錄音分頁來的沒有
   let quickRoom = null;
   let bk = null; // v6.1 預約模式（見「預約之後的時段」）；null＝臨時會議
+  let pk = null; // v6.8 上傳錄音檔只選人：{ before: 打開前勾的人 }；null＝不是
   function openQuick(room) {
     bkMode(null); // v6.1：同一個選單也當預約用，回到臨時會議的樣子
     quickRoom = room && room.key ? room : null;
@@ -2118,7 +2129,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   }
   // 按「開始」先跳確認選單（v5.1，見 askQuick）
   $("btnQuick").addEventListener("click", () => openQuick());
-  $("qCancel").addEventListener("click", () => { if (bk && bk.step === 2) { bkStep(1); return; } $("quickSheet").hidden = true; if (bk) closeBook(); });
+  $("qCancel").addEventListener("click", () => { if (pk) { closePick(false); return; } if (bk && bk.step === 2) { bkStep(1); return; } $("quickSheet").hidden = true; if (bk) closeBook(); });
   $("qSearch").addEventListener("input", renderQuick);
 
   // ---------- 錄音 ----------
@@ -2629,6 +2640,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   let dupPending = null;
   function askDupRec(t, c) {
     dupPending = { name: t.name, ev: t.ev };
+    $("btnDupRecGo").textContent = "還是要錄";
     const when = typeof c.at === "number" ? c.at : Date.parse(c.at);
     $("dupRecTitle").textContent = c.state === "done" ? "這場已經錄過了（其他手機）" : "這場" + (isFinite(when) ? " " + HM(when) + " 起" : "") + "已經有其他手機在錄";
     $("dupRecText").textContent = "「" + t.name + "」再錄一份會多一份會議記錄";
@@ -2637,8 +2649,21 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     loadEvents("重複錄音", true); // 清單標出「其他手機錄音中」
   }
   const closeDupRec = () => { dupPending = null; $("dupRecConfirm").hidden = true; };
+  // v6.8 上傳錄音檔：同一個確認選單，按「還是要上傳」進下一步
+  function askDupFile(e, state) {
+    dupPending = { name: e.title, file: true };
+    $("dupRecTitle").textContent = state === "done" ? "這場已經錄過了（其他手機）" : "這場有其他手機正在錄";
+    $("dupRecText").textContent = "「" + e.title + "」再上傳會多一份會議記錄";
+    $("btnDupRecGo").textContent = "還是要上傳";
+    $("dupRecConfirm").hidden = false;
+    log("上傳錄音檔：別支手機" + (state === "done" ? "錄過" : "正在錄") + "這場，先確認：" + e.title);
+  }
   // 按「還是要錄」那一下直接呼叫 startMeeting（中間不能 await：iPhone 要在點擊當下開音訊）
-  $("btnDupRecGo").addEventListener("click", () => { const t = dupPending; closeDupRec(); if (t) startMeeting(t, { force: true }); });
+  $("btnDupRecGo").addEventListener("click", () => {
+    const t = dupPending; closeDupRec();
+    if (t && t.file) { log("還是要上傳：" + t.name); fs.step = 3; renderFile(); return; }
+    if (t) startMeeting(t, { force: true });
+  });
   $("btnDupRecBack").addEventListener("click", () => { if (dupPending) log("不錄（別支手機在錄或錄過）：" + dupPending.name); closeDupRec(); });
   $("dupRecConfirm").addEventListener("click", (e) => { if (e.target === $("dupRecConfirm")) closeDupRec(); });
 
@@ -3605,6 +3630,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 
   function bkMode(on) {
     if (!on) bk = null;
+    pk = null; $("quickSheet").classList.remove("pk");
     $("qHead").textContent = bk ? "預約 " + bk.room.name : "臨時會議";
     $("bkBox").hidden = !bk;
     $("qName").placeholder = "會議名稱";
@@ -4170,7 +4196,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     const t = { name: p.raw, quick: { memberIds: p.ids, room: quickRoom } };
     startMeeting(t); // 點擊當下呼叫（中間不能 await）：從會議室開的也一樣，startMeeting 先啟動音訊才等預約結果
   }
-  $("qStart").addEventListener("click", () => (bk ? (bk.step === 1 ? bkNext() : bookGo()) : askQuick(true)));
+  $("qStart").addEventListener("click", () => (pk ? closePick(true) : bk ? (bk.step === 1 ? bkNext() : bookGo()) : askQuick(true)));
   $("btnQConfirm").addEventListener("click", quickGo);
   // 返回修改：只關確認選單，臨時會議畫面上的名稱和勾選的人都還在
   $("btnQBack").addEventListener("click", () => { quickPending = null; $("quickConfirm").hidden = true; });
@@ -4182,7 +4208,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   const WD = "日一二三四五六";
   // auto：會議是依檔案時間自動選的｜picked：使用者在「是哪一場？」自己動過（不再自動選）｜guessT：等那天的會議讀完再猜｜prefix：上傳中／傳過的檔名前綴
   const fs = { step: 1, date: "", events: null, evErr: "", loading: false, sel: null, manual: false, files: [], busy: false, result: "",
-    auto: false, picked: false, guessT: 0, prefix: "" };
+    auto: false, picked: false, guessT: 0, prefix: "", ids: [] };
   const mmss = (s) => Math.floor(s / 60) + ":" + pad(Math.round(s % 60));
   function fileDays() {
     const out = [];
@@ -4194,7 +4220,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   }
   function openFile() {
     Object.assign(fs, { step: 1, date: today(), events: null, evErr: "", sel: null, manual: false, files: [], busy: false, result: "",
-      auto: false, picked: false, guessT: 0, prefix: "" });
+      auto: false, picked: false, guessT: 0, prefix: "", ids: lsJson("mv_member_pick", []).map(String) });
     $("fileMName").value = ""; $("fileMDate").value = today(); $("fileMTime").value = "";
     $("fileMDate").max = today(); $("fileMDate").min = fileDays()[7].v;
     show("file"); renderFile();
@@ -4208,7 +4234,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     if (fs.date !== date) return; // 中途換了日期
     fs.loading = false;
     if (v.ok) fs.events = v.r.events.map((e) => ({ id: String(e.id), title: String(e.title || "（沒有標題）"), start: Date.parse(e.start), end: Date.parse(e.end),
-      guests: typeof e.guests === "number" ? e.guests : null })).filter((e) => e.id && isFinite(e.start) && isFinite(e.end));
+      guests: typeof e.guests === "number" ? e.guests : null, rec: e.rec || null })).filter((e) => e.id && isFinite(e.start) && isFinite(e.end));
     else fs.evErr = v.reject || v.fail;
     if (fs.guessT && !fs.picked) applyGuess();
     renderFile();
@@ -4247,8 +4273,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   function fileMeeting() {
     if (fs.manual) {
       const name = $("fileMName").value.trim(), d = $("fileMDate").value, t = $("fileMTime").value;
-      if (!cleanName(name) || !/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{2}:\d{2}$/.test(t)) return null;
-      return { name: name, start: new Date(d + "T" + t + ":00"), end: null, eventId: "" };
+      if (!cleanName(name) || !/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{2}:\d{2}$/.test(t) || !fs.ids.length) return null; // v6.8 至少 1 位與會人員
+      return { name: name, start: new Date(d + "T" + t + ":00"), end: null, eventId: "", memberIds: fs.ids.slice() };
     }
     return fs.sel ? { name: fs.sel.title, start: new Date(fs.sel.start), end: new Date(fs.sel.end), eventId: fs.sel.id } : null;
   }
@@ -4291,6 +4317,31 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   }
   const filePrefix = (m) => prefixOf(m.start, cleanName(m.name) || "會議");
   const fileSegName = (m, f, i) => filePrefix(m) + "_" + pad(i + 1) + "." + f.ext;
+  // v6.8 與會人員（上傳錄音檔「沒有在日曆上」）：名單讀到了就寫名字，還沒讀到寫人數
+  function fileNames() {
+    const ms = sortMembers(fs.ids.map((id) => (members || []).find((m) => m.id === id)).filter(Boolean));
+    return ms.length ? ms.map((m) => m.name).join("、") + (ms.length < fs.ids.length ? " 等 " + fs.ids.length + " 人" : "") : fs.ids.length + " 人";
+  }
+  function openPick() {
+    bkMode(null);
+    pk = { before: new Set(picked) };
+    picked.clear(); fs.ids.forEach((id) => picked.add(id));
+    $("quickSheet").classList.add("pk");
+    $("qHead").textContent = "與會人員";
+    $("qRoomNote").hidden = true;
+    $("qSearch").value = ""; $("qErr").textContent = ""; qDept = "";
+    $("quickSheet").hidden = false;
+    $("quickSheet").querySelector(".panel").scrollTop = 0;
+    renderQuick();
+    loadMembers("上傳錄音檔選人");
+  }
+  function closePick(ok) {
+    if (!pk) return;
+    if (ok) { fs.ids = pickedIds(); lsSet("mv_member_pick", JSON.stringify(fs.ids)); log("上傳錄音檔：與會人員 " + fs.ids.length + " 人"); }
+    else { picked.clear(); pk.before.forEach((id) => picked.add(id)); }
+    pk = null; $("quickSheet").classList.remove("pk"); $("quickSheet").hidden = true;
+    renderFile();
+  }
   function renderFile() {
     renderRecent(); // 從首頁按「重送」時，上傳進度在「最近的錄音」
     if (screen !== "file") return;
@@ -4317,6 +4368,9 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
       $("fileEvMsg").className = "msg" + (fs.evErr ? " warn" : "");
       $("fileManualBtn").classList.toggle("sel", fs.manual);
       $("fileManual").hidden = !fs.manual;
+      $("fileMPeopleTxt").textContent = fs.ids.length ? fileNames() : "還沒選（至少 1 人，記得勾自己）";
+      $("fileMPeopleTxt").style.color = fs.ids.length ? "var(--fg)" : "var(--orange, #c26b00)";
+      $("fileMPeople").textContent = fs.ids.length ? "修改與會人員" : "選擇與會人員";
       can = !!fileMeeting();
     } else if (st === 1) {
       // 還沒選檔：大的藍色按鈕；選好之後改成一般按鈕（藍色主要按鈕留給下面的「下一步」）
@@ -4343,8 +4397,10 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
       const m = fileMeeting();
       const total = fs.files.reduce((s, f) => s + (f.dur || 0), 0);
       const sum = $("fileSummary"); sum.textContent = "";
-      sum.append(el("p", "", el("b", "", m.name)), el("p", "", ymd(m.start) + " " + HM(m.start)),
-        el("p", "", fs.files.length + " 個檔" + (total ? "，共 " + mmss(total) : "")));
+      const nameP = el("p"); nameP.append(el("b", "", m.name)); // v6.8：原本 el("p","",元素) 會顯示成「[object HTMLElement]」
+      sum.append(nameP, el("p", "", ymd(m.start) + " " + HM(m.start)),
+        el("p", "", fs.files.length + " 個檔" + (total ? "，共 " + mmss(total) : "")),
+        el("p", "", m.memberIds ? "與會：" + fileNames() : typeof fs.sel.guests === "number" && fs.sel.guests > 0 ? "與會 " + fs.sel.guests + " 人（依日曆）" : "與會：依日曆"));
       // v5.2：上傳開始後只放一個大狀態（能不能關掉）；每個檔的上傳名稱、狀態在診斷資訊
       const started = fs.busy || !!fs.result;
       sum.hidden = started;
@@ -4404,6 +4460,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     const content = { meeting: m.name, start: m.start.toISOString(), end: (m.end || new Date(m.start.getTime() + total * 1000)).toISOString(),
       endReason: "file", attendees: [], segments: fs.files.length, source: "file" };
     if (m.eventId) content.calendarEventId = m.eventId;
+    else if (m.memberIds && m.memberIds.length) content.memberIds = m.memberIds; // v6.8 後端 v0.23 補成與會者
     const v = await request({ action: "complete", name: prefix + "_完成.json", content: content }, RETRY_WAIT, null, prefix + "_完成.json");
     fs.busy = false;
     if (!v.ok) {
@@ -4423,9 +4480,15 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
   $("fileInput").addEventListener("change", () => { addFiles($("fileInput").files); $("fileInput").value = ""; });
   $("fileManualBtn").addEventListener("click", () => { fs.manual = !fs.manual; fs.picked = true; fs.auto = false; if (fs.manual) fs.sel = null; renderFile(); });
   ["fileMName", "fileMDate", "fileMTime"].forEach((id) => $(id).addEventListener("input", renderFile));
+  $("fileMPeople").addEventListener("click", openPick);
   $("fileNext").addEventListener("click", () => {
     if (fs.step === 1) { enterWhich(); return; }
-    if (fs.step === 2) { fs.step = 3; renderFile(); return; }
+    if (fs.step === 2) {
+      // v6.8 選的日曆會議別支手機錄過或正在錄 → 先問一次（再上傳會多一份會議記錄、多寄一封）
+      const o = !fs.manual && fs.sel && otherRec(fs.sel);
+      if (o) { askDupFile(fs.sel, o); return; }
+      fs.step = 3; renderFile(); return;
+    }
     if (fs.result === "done" || fs.result === "dup") { goHome(); return; }
     uploadFiles();
   });
