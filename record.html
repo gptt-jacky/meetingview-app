@@ -71,8 +71,11 @@
            沿用臨時會議的選人清單），完成檔帶 memberIds，後端 v0.23 補成與會者（舊後端會忽略，跟以前一樣沒有與會者）；
            選的日曆會議已經有其他手機錄過或正在錄 → 先問一次（「還是要上傳」「返回」），不然會多一份會議記錄、多寄一封；
            「確認上傳」那一步列出與會者（日曆會議寫人數），自動猜錯場次比較容易發現；修正那一步的會議名稱顯示成「[object HTMLElement]」（v5.1 起的錯誤）
+     v6.8.1（11/26）：臨時會議建日曆活動失敗（例如當下網路不穩）時，勾選的與會人員不再遺失：完成檔一律帶 memberIds，
+           後端 v0.23 在沒有日曆活動時補成與會者（有日曆活動時照舊用日曆的與會者）；頁面重開接著錄也保留。
+           11/25 實例：臨時會議建日曆失敗 → 完成檔沒有與會者 → 會議記錄只寄給組長
      放在公開的 GitHub Pages：不能寫死任何網址、key、email、會議內容
-     最後更新: 2026/11/3 -->
+     最後更新: 2026/11/26 -->
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
@@ -893,7 +896,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 <script>
 (function () {
   "use strict";
-  const VERSION = "record v6.8（11/9）";
+  const VERSION = "record v6.8.1（11/26）";
   const $ = (id) => document.getElementById(id);
   const pad = (n) => String(n).padStart(2, "0");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1244,6 +1247,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
         const t0 = body.start ? Date.parse(body.start) : Date.now(), t1 = t0 + (body.minutes || 60) * MIN;
         const bookDay = body.start ? ymd(new Date(t0)) : "";
         const fakeHas = (t) => new RegExp("(^|,)" + t + "(,|$)").test(cfg.fake());
+        if (body.action === "createEvent" && !body.start && fakeHas("evfail")) return reply(200, { ok: false, error: "範例：日曆活動建立失敗", action: body.action }); // v6.8.1 模擬臨時會議建日曆失敗
         if (body.action === "createEvent" && body.start && fakeHas("toolate")) return reply(200, { ok: false, error: "這個時間已經過了", tooLate: true, action: body.action });
         if (body.action === "createEvent" && body.start && (fakeHas("needmembers") || !(body.memberIds || []).length))
           return reply(200, { ok: false, error: "請至少選 1 位與會人員（記得勾自己）", needMembers: true });
@@ -2383,6 +2387,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     if (m.cancelled) return Promise.resolve(); // v5.3：取消的會議不再寫完成檔
     const content = { meeting: m.name, start: m.start, calendarEventId: m.eventId || "", attendees: [], segments: m.segments };
     if (m.end) { content.end = m.end; content.endReason = m.endReason; }
+    if (m.memberIds && m.memberIds.length) content.memberIds = m.memberIds; // v6.8.1 臨時會議勾選的人：日曆建失敗時後端用它補與會者
     return store.put({ kind: "complete", name: completeName(m), prefix: m.prefix, status: m.ready ? "pending" : m.end ? "ending" : "recording",
       createdAt: m.createdAt, updatedAt: Date.now(), content: content,
       meta: { t0: m.t0, evStart: m.evStart, evEnd: m.evEnd, endAt: m.endAt, quick: m.quick, lastNo: m.lastNo || 0 } });
@@ -2505,7 +2510,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
       evStart: ev ? ev.start : 0, evEnd: ev ? ev.end : 0, quick: !!quickRes, noRoom: !!quickRes && !quickRes.room, // v6.6.1 從錄音分頁開的（沒有會議室）
       // 時間到提醒的基準：日曆結束時間；臨時會議、沒有日曆、補錄已結束的會議 → 從現在起 60 分鐘；在會議室開、下一場更早開始 → 到那時（v6.0）
       endAt: ev && ev.end > Date.now() ? ev.end : Math.min(Date.now() + QUICK_MS, t.quick && t.quick.room && t.quick.room.until ? Date.now() + t.quick.room.until - roomNow() : Infinity),
-      segments: 0, segNo: 0, saves: [], status: "recording", end: "", endReason: "", completeSent: false, remind: 0 };
+      segments: 0, segNo: 0, saves: [], status: "recording", end: "", endReason: "", completeSent: false, remind: 0,
+      memberIds: t.quick && t.quick.memberIds && t.quick.memberIds.length ? t.quick.memberIds.slice() : null };
     if (quickRes) { quickRes.mine = m; quickRes.attach(m); }
     meetings.set(m.prefix, m);
     histPut(m.prefix, { n: m.name, t: m.t0, a: m.t0, s: 0, st: "rec" });
@@ -4579,7 +4585,8 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     const t0 = mt.t0 || Date.parse(c.start);
     const m = { name: c.meeting, prefix: r.prefix, start: c.start, t0: t0, createdAt: r.createdAt, eventId: c.calendarEventId || "", eventP: null,
       evStart: mt.evStart || 0, evEnd: mt.evEnd || 0, quick: !!mt.quick, endAt: mt.endAt || t0 + QUICK_MS,
-      segments: c.segments || 0, segNo: lastNo, lastNo: lastNo, saves: [], status: "recording", end: "", endReason: "", completeSent: false, remind: 0 };
+      segments: c.segments || 0, segNo: lastNo, lastNo: lastNo, saves: [], status: "recording", end: "", endReason: "", completeSent: false, remind: 0,
+      memberIds: c.memberIds || null };
     if (m.quick) { m.eventText = m.eventId ? "" : "這場沒有對應日曆活動"; m.eventNg = !m.eventId; }
     meetings.set(m.prefix, m);
     meeting = m; lastTouch = Date.now(); lastDone = "";
