@@ -74,8 +74,12 @@
      v6.8.1（11/26）：臨時會議建日曆活動失敗（例如當下網路不穩）時，勾選的與會人員不再遺失：完成檔一律帶 memberIds，
            後端 v0.23 在沒有日曆活動時補成與會者（有日曆活動時照舊用日曆的與會者）；頁面重開接著錄也保留。
            11/25 實例：臨時會議建日曆失敗 → 完成檔沒有與會者 → 會議記錄只寄給組長
+     v6.9（12/1）：上傳錄音檔不用自己剪了（Jacky 12/1：要自己切太麻煩）：m4a、mp3、aac、wav 超過 21 分鐘或 25 MB，
+           選完檔自動切成 20 分鐘以內、22 MB 以內的幾段（各段等長），清單直接列出切好的段；不重新編碼、音質不變，手機上幾秒就切完；
+           m4a 把原本的 AAC 音框重新包成 m4a（stsd 照原檔），mp3、aac 在音框邊界切（mp3 拿掉 Xing／Info 標頭），wav 切 PCM；
+           切不開（格式不認得、檔案壞掉）才照舊請使用者自己剪
      放在公開的 GitHub Pages：不能寫死任何網址、key、email、會議內容
-     最後更新: 2026/11/26 -->
+     最後更新: 2026/12/1 -->
 <html lang="zh-Hant-TW">
 <head>
 <meta charset="utf-8">
@@ -896,7 +900,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
 <script>
 (function () {
   "use strict";
-  const VERSION = "record v6.8.1（11/26）";
+  const VERSION = "record v6.9（12/1）";
   const $ = (id) => document.getElementById(id);
   const pad = (n) => String(n).padStart(2, "0");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -4284,15 +4288,241 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
     }
     return fs.sel ? { name: fs.sel.title, start: new Date(fs.sel.start), end: new Date(fs.sel.end), eventId: fs.sel.id } : null;
   }
+  // ---------- v6.9 長錄音檔自動切段（12/1 Jacky：上傳錄音檔要自己切太麻煩）----------
+  // 不重新編碼（音質不變、手機上幾秒就切完）：m4a 把原本的 AAC 音框重新包成幾個 m4a；mp3、aac（ADTS）在音框邊界切；wav 切 PCM。
+  // 每段不超過 SPLIT_S 秒、PART_MAX 位元組；段數取兩個條件都滿足的最少段數，各段等長（不會切出很短的尾巴）。
+  // 切不開（格式不認得、檔案壞掉）→ 照舊請使用者自己剪；webm 不切（錄音頁自己錄的才是 webm，本來就分段）。
+  const SPLIT_S = 1200, PART_MAX = 22 * 1048576;
+  const SPLITTABLE = { m4a: 1, mp3: 1, aac: 1, wav: 1 };
+  const needSplit = (f) => SPLITTABLE[f.ext] && !f.part && !f.splitFail && !f.splitting && (f.size > FILE_MAX || (f.dur || 0) > SPLIT_S + 60);
+  function readBuf(file) {
+    if (file.arrayBuffer) return file.arrayBuffer();
+    return new Promise((ok, ng) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => ng(r.error); r.readAsArrayBuffer(file); });
+  }
+  const str4 = (u8, p) => String.fromCharCode(u8[p], u8[p + 1], u8[p + 2], u8[p + 3]);
+  // 開頭的 ID3v2 標籤（mp3、aac 常有）：跳過
+  const id3Skip = (u8) => (u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33 ? 10 + (((u8[6] & 127) << 21) | ((u8[7] & 127) << 14) | ((u8[8] & 127) << 7) | (u8[9] & 127)) + (u8[5] & 0x10 ? 10 : 0) : 0);
+  // mp3 音框（只認 Layer III）：[{ off, len, d（秒）}]；第一個音框是 Xing／Info／VBRI 標頭（記整個檔的長度）就拿掉，不然每段都會被當成整個檔那麼長
+  function mp3Frames(u8) {
+    const BR1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], BR2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const SR = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+    const out = [];
+    let p = id3Skip(u8), miss = 0;
+    while (p + 4 <= u8.length) {
+      const b1 = u8[p + 1], b2 = u8[p + 2], ver = (b1 >> 3) & 3, bri = b2 >> 4, sri = (b2 >> 2) & 3;
+      if (u8[p] !== 0xFF || (b1 & 0xE0) !== 0xE0 || ver === 1 || ((b1 >> 1) & 3) !== 1 || !bri || bri === 15 || sri === 3) {
+        if (++miss > 65536) break; p++; continue; // 找下一個音框（中間有雜訊、結尾的 ID3v1 標籤）
+      }
+      const sr = SR[ver][sri], len = Math.floor((ver === 3 ? 144 : 72) * (ver === 3 ? BR1 : BR2)[bri] * 1000 / sr) + ((b2 >> 1) & 1);
+      if (p + len > u8.length) break;
+      out.push({ off: p, len: len, d: (ver === 3 ? 1152 : 576) / sr });
+      p += len; miss = 0;
+    }
+    if (out.length && /Xing|Info|VBRI/.test(String.fromCharCode.apply(null, u8.subarray(out[0].off, out[0].off + Math.min(out[0].len, 64))))) out.shift();
+    return out;
+  }
+  // aac（ADTS）音框
+  function adtsFrames(u8) {
+    const SR = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    const out = [];
+    let p = id3Skip(u8), miss = 0;
+    while (p + 7 <= u8.length) {
+      const sr = SR[(u8[p + 2] >> 2) & 15], len = ((u8[p + 3] & 3) << 11) | (u8[p + 4] << 3) | (u8[p + 5] >> 5);
+      if (u8[p] !== 0xFF || (u8[p + 1] & 0xF6) !== 0xF0 || !sr || len < 7) { if (++miss > 65536) break; p++; continue; }
+      if (p + len > u8.length) break;
+      out.push({ off: p, len: len, d: 1024 * ((u8[p + 6] & 3) + 1) / sr });
+      p += len; miss = 0;
+    }
+    return out;
+  }
+  // m4a（MP4）：讀聲音軌的 stsd（原樣沿用）、每個樣本的位置、大小、長度
+  function mp4Info(u8) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const u32 = (p) => dv.getUint32(p);
+    const kids = (p, end) => {
+      const out = [];
+      while (p + 8 <= end) {
+        let size = u32(p), h = 8;
+        if (size === 1) { size = u32(p + 8) * 4294967296 + u32(p + 12); h = 16; } else if (size === 0) size = end - p;
+        if (size < h || p + size > end) break;
+        out.push({ p: p, h: h, end: p + size, type: str4(u8, p + 4) });
+        p += size;
+      }
+      return out;
+    };
+    const one = (list, t) => list.find((b) => b.type === t);
+    const inside = (b) => kids(b.p + b.h, b.end);
+    const moov = one(kids(0, u8.length), "moov");
+    if (!moov) throw new Error("不是 m4a 格式（找不到 moov）");
+    let mdia = null;
+    inside(moov).filter((b) => b.type === "trak").forEach((t) => {
+      const m = one(inside(t), "mdia"), hd = m && one(inside(m), "hdlr");
+      if (!mdia && hd && str4(u8, hd.p + hd.h + 8) === "soun") mdia = m;
+    });
+    if (!mdia) throw new Error("找不到聲音軌");
+    const mdhd = one(inside(mdia), "mdhd"), minf = one(inside(mdia), "minf"), stbl = minf && one(inside(minf), "stbl");
+    if (!mdhd || !stbl) throw new Error("聲音軌不完整");
+    const ts = u32(mdhd.p + mdhd.h + (u8[mdhd.p + mdhd.h] === 1 ? 20 : 12));
+    const sb = inside(stbl), get = (t) => one(sb, t);
+    const stsd = get("stsd"), stts = get("stts"), stsc = get("stsc"), stsz = get("stsz"), stco = get("stco") || get("co64");
+    if (!stsd || !stts || !stsc || !stsz || !stco) throw new Error("聲音軌缺少樣本表");
+    const B = (b) => b.p + b.h + 4; // 跳過 version、flags
+    const n = u32(B(stsz) + 4), fixed = u32(B(stsz));
+    const size = (i) => fixed || u32(B(stsz) + 8 + 4 * i);
+    const deltas = [];
+    for (let i = 0, c = u32(B(stts)); i < c && deltas.length < n; i++) {
+      const k = u32(B(stts) + 4 + 8 * i), d = u32(B(stts) + 8 + 8 * i);
+      for (let j = 0; j < k && deltas.length < n; j++) deltas.push(d);
+    }
+    const nc = u32(B(stco)), big = stco.type === "co64";
+    const chunkOff = (i) => (big ? u32(B(stco) + 4 + 8 * i) * 4294967296 + u32(B(stco) + 8 + 8 * i) : u32(B(stco) + 4 + 4 * i));
+    const runs = [];
+    for (let i = 0, c = u32(B(stsc)); i < c; i++) runs.push({ first: u32(B(stsc) + 4 + 12 * i), per: u32(B(stsc) + 8 + 12 * i) });
+    const frames = [];
+    let s = 0;
+    for (let ch = 0; ch < nc && s < n; ch++) {
+      let r = runs.length - 1;
+      while (r > 0 && runs[r].first > ch + 1) r--;
+      let off = chunkOff(ch);
+      for (let j = 0; j < runs[r].per && s < n; j++, s++) {
+        const len = size(s);
+        if (off + len > u8.length) throw new Error("檔案不完整");
+        frames.push({ off: off, len: len, t: deltas[s] || deltas[deltas.length - 1] || 1024, d: (deltas[s] || 1024) / ts });
+        off += len;
+      }
+    }
+    if (!frames.length) throw new Error("沒有聲音樣本");
+    return { frames: frames, ts: ts, stsd: u8.subarray(stsd.p, stsd.end) };
+  }
+  // 組一個 box：type＋內容（數字是 4 位元組大端序；陣列 [n, 位元組數] 指定寬度）
+  function mp4Box(type, parts) {
+    const bufs = parts.map((x) => {
+      if (x instanceof Uint8Array) return x;
+      const v = Array.isArray(x) ? x[0] : x, w = Array.isArray(x) ? x[1] : 4, b = new Uint8Array(w);
+      for (let i = w - 1, t = v; i >= 0; i--, t = Math.floor(t / 256)) b[i] = t & 255;
+      return b;
+    });
+    const len = 8 + bufs.reduce((s, b) => s + b.length, 0), out = new Uint8Array(len);
+    new DataView(out.buffer).setUint32(0, len);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    let p = 8;
+    bufs.forEach((b) => { out.set(b, p); p += b.length; });
+    return out;
+  }
+  const latin = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+  // 一段 m4a：ftyp＋moov（一個 chunk 裝全部樣本）＋mdat；stsd 照原檔（AAC 設定不變）
+  function mp4Part(u8, info, fr) {
+    const ticks = fr.reduce((s, f) => s + f.t, 0);
+    const MATRIX = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
+    const stts = [];
+    fr.forEach((f) => { const last = stts[stts.length - 1]; if (last && last[1] === f.t) last[0]++; else stts.push([1, f.t]); });
+    const stbl = (off) => mp4Box("stbl", [info.stsd,
+      mp4Box("stts", [0, stts.length].concat(...stts)),
+      mp4Box("stsc", [0, 1, 1, fr.length, 1]),
+      mp4Box("stsz", [0, 0, fr.length].concat(fr.map((f) => f.len))),
+      mp4Box("stco", [0, 1, off])]);
+    const moov = (off) => mp4Box("moov", [
+      mp4Box("mvhd", [0, 0, 0, info.ts, ticks, 0x10000, [0x100, 2], [0, 10]].concat(MATRIX, [[0, 24], 2])),
+      mp4Box("trak", [
+        mp4Box("tkhd", [7, 0, 0, 1, 0, ticks, [0, 8], [0, 2], [0, 2], [0x100, 2], [0, 2]].concat(MATRIX, [0, 0])),
+        mp4Box("mdia", [
+          mp4Box("mdhd", [0, 0, 0, info.ts, ticks, [0x55C4, 2], [0, 2]]),
+          mp4Box("hdlr", [0, 0, latin("soun"), [0, 12], latin("SoundHandler\0")]),
+          mp4Box("minf", [mp4Box("smhd", [0, [0, 4]]), mp4Box("dinf", [mp4Box("dref", [0, 1, mp4Box("url ", [1])])]), stbl(off)])])])]);
+    const ftyp = mp4Box("ftyp", [latin("M4A "), 0, latin("M4A mp42isom")]);
+    const data = fr.reduce((s, f) => s + f.len, 0);
+    const mdat = new Uint8Array(8);
+    new DataView(mdat.buffer).setUint32(0, 8 + data); mdat.set(latin("mdat"), 4);
+    const head = moov(0).length; // stco 的值不影響長度
+    return new Blob([ftyp, moov(ftyp.length + head + 8), mdat].concat(slices(u8, fr)), { type: FILE_EXT.m4a });
+  }
+  // 把連在一起的音框合成一塊，Blob 才不會由幾萬個小片段組成
+  function slices(u8, fr) {
+    const out = [];
+    let a = -1, b = -1;
+    fr.forEach((f) => { if (f.off === b) b += f.len; else { if (a >= 0) out.push(u8.subarray(a, b)); a = f.off; b = f.off + f.len; } });
+    if (a >= 0) out.push(u8.subarray(a, b));
+    return out;
+  }
+  // wav：PCM 每秒一個「音框」；每段用原本的 fmt 區塊＋新的 data 區塊
+  function wavInfo(u8) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    if (str4(u8, 0) !== "RIFF" || str4(u8, 8) !== "WAVE") throw new Error("不是 wav 格式");
+    let p = 12, fmt = null, data = null;
+    while (p + 8 <= u8.length && !(fmt && data)) {
+      const t = str4(u8, p), n = dv.getUint32(p + 4, true);
+      if (t === "fmt ") fmt = u8.subarray(p, p + 8 + n);
+      if (t === "data") data = { p: p + 8, n: Math.min(n, u8.length - p - 8) };
+      p += 8 + n + (n & 1);
+    }
+    if (!fmt || !data) throw new Error("wav 缺少 fmt 或 data");
+    const fv = new DataView(fmt.buffer, fmt.byteOffset, fmt.byteLength), rate = fv.getUint32(12, true), align = fv.getUint16(20, true); // fmt 區塊：+12 取樣率、+20 每個取樣的位元組數
+    if (!rate || !align) throw new Error("wav 格式資訊不對");
+    const step = rate * align, frames = [];
+    for (let o = 0; o < data.n; o += step) { const len = Math.min(step, data.n - o); frames.push({ off: data.p + o, len: len, d: len / step }); }
+    return { fmt: fmt, frames: frames };
+  }
+  function wavPart(u8, info, fr) {
+    const n = fr.reduce((s, f) => s + f.len, 0), h = new Uint8Array(12 + info.fmt.length + 8), dv = new DataView(h.buffer);
+    h.set(latin("RIFF"), 0); dv.setUint32(4, h.length - 8 + n, true); h.set(latin("WAVE"), 8);
+    h.set(info.fmt, 12); h.set(latin("data"), 12 + info.fmt.length); dv.setUint32(16 + info.fmt.length, n, true);
+    return new Blob([h].concat(slices(u8, fr)), { type: FILE_EXT.wav });
+  }
+  // 切成幾段：[{ blob, dur }]；不用切（夠短、夠小）回只有一段
+  function splitAudio(u8, ext) {
+    let info, make;
+    if (ext === "m4a") { info = mp4Info(u8); make = (fr) => mp4Part(u8, info, fr); }
+    else if (ext === "wav") { info = wavInfo(u8); make = (fr) => wavPart(u8, info, fr); }
+    else {
+      const frames = ext === "mp3" ? mp3Frames(u8) : adtsFrames(u8);
+      if (frames.length < 10) throw new Error("讀不到 " + ext + " 的音框");
+      info = { frames: frames };
+      make = (fr) => new Blob(slices(u8, fr), { type: FILE_EXT[ext] });
+    }
+    const fr = info.frames, total = fr.reduce((s, f) => s + f.d, 0), bytes = fr.reduce((s, f) => s + f.len, 0);
+    const n = Math.max(1, Math.ceil(total / SPLIT_S - 0.001), Math.ceil(bytes / PART_MAX));
+    if (n === 1 && u8.length <= FILE_MAX) return [{ blob: null, dur: total }];
+    const per = total / n, groups = [[]];
+    let t = 0;
+    fr.forEach((f) => { if (t >= per * groups.length && groups.length < n && groups[groups.length - 1].length) groups.push([]); groups[groups.length - 1].push(f); t += f.d; });
+    return groups.map((g) => ({ blob: make(g), dur: g.reduce((s, f) => s + f.d, 0) }));
+  }
+  if (cfg.fake()) window.__mvSplitAudio = splitAudio; // 範例版：測試切段用
+  async function splitFile(f) {
+    f.splitting = true; renderFile();
+    try {
+      const parts = splitAudio(new Uint8Array(await readBuf(f.file)), f.ext);
+      f.splitting = false;
+      const i = fs.files.indexOf(f);
+      if (i < 0) return; // 切的時候被移除了
+      if (!parts[0].blob) { f.dur = f.dur || parts[0].dur; f.part = true; checkFile(f); renderFile(); return; } // 不用切
+      const base = f.name.replace(/\.[^.]+$/, "");
+      const add = parts.map((x, k) => ({ file: new File([x.blob], base + "_" + pad(k + 1) + "." + f.ext, { type: FILE_EXT[f.ext], lastModified: f.file.lastModified }),
+        name: f.name + "（第 " + (k + 1) + "／" + parts.length + " 段）", size: x.blob.size, ext: f.ext, dur: x.dur, part: true,
+        err: "", warn: "", done: false, retried: false, st: "" }));
+      add.forEach(checkFile);
+      fs.files.splice.apply(fs.files, [i, 1].concat(add));
+      log("自動切段：" + f.name + "（" + mb(f.size) + (f.dur ? "，" + mmss(f.dur) : "") + "）→ " + add.length + " 段：" + add.map((a) => mmss(a.dur) + "／" + mb(a.size)).join("、"));
+    } catch (e) {
+      f.splitting = false; f.splitFail = e.message || String(e);
+      checkFile(f);
+      log("自動切段失敗：" + f.name + "：" + f.splitFail);
+    }
+    renderFile();
+  }
   function checkFile(f) {
-    f.err = !FILE_EXT[f.ext] ? "這個格式不支援，請轉成 m4a 或 mp3" : f.size > FILE_MAX ? "檔案太大，請先剪成 20 分鐘以內的幾段（語音備忘錄可以剪）" : "";
-    f.warn = !f.err && f.dur > FILE_LONG ? "超過 30 分鐘的檔，逐字稿可能不完整，建議剪成 20 分鐘一段" : "";
+    // v6.9 m4a、mp3、aac、wav 太大或太長會自動切段：切之前不擋；切不開才請使用者自己剪
+    const auto = SPLITTABLE[f.ext] && !f.part && !f.splitFail;
+    f.err = !FILE_EXT[f.ext] ? "這個格式不支援，請轉成 m4a 或 mp3" : f.splitting || auto ? "" :
+      f.size > FILE_MAX ? (f.splitFail ? "沒辦法自動切開（" + f.splitFail + "），請先剪成 20 分鐘以內的幾段（語音備忘錄可以剪）" : "檔案太大，請先剪成 20 分鐘以內的幾段（語音備忘錄可以剪）") : "";
+    f.warn = !f.err && !f.splitting && !auto && f.dur > FILE_LONG ? "超過 30 分鐘的檔，逐字稿可能不完整，建議剪成 20 分鐘一段" : "";
   }
   // 長度：用 <audio> 讀 metadata（讀不到就不顯示，不擋）
   function readDuration(f) {
     const url = URL.createObjectURL(f.file);
     const a = new Audio();
-    const done = (d) => { if (f.dur !== undefined) return; f.dur = isFinite(d) && d > 0 ? d : null; URL.revokeObjectURL(url); checkFile(f); renderFile(); };
+    const done = (d) => { if (f.dur !== undefined) return; f.dur = isFinite(d) && d > 0 ? d : null; URL.revokeObjectURL(url); checkFile(f); renderFile();
+      if (needSplit(f)) splitFile(f); else if (SPLITTABLE[f.ext] && !f.part) { f.part = true; checkFile(f); renderFile(); } }; // v6.9 夠短、夠小就不切
     a.preload = "metadata";
     a.addEventListener("loadedmetadata", () => done(a.duration));
     a.addEventListener("error", () => done(null));
@@ -4389,6 +4619,7 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
         t.append(el("b", "", pad(i + 1) + "　" + f.name),
           el("small", "", (f.dur ? mmss(f.dur) + "・" : "") + mb(f.size)));
         if (f.err) t.append(el("small", "ng", f.err));
+        else if (f.splitting) t.append(el("small", "", "超過 20 分鐘，自動切成幾段中…"));
         else if (f.warn) t.append(el("small", "warn", f.warn));
         row.append(t, iconBtn("i-up", "往上", () => moveFile(i, -1), i === 0), iconBtn("i-down", "往下", () => moveFile(i, 1), i === fs.files.length - 1),
           iconBtn("i-x", "移除", () => { fs.files.splice(i, 1); renderFile(); }));
@@ -4398,14 +4629,14 @@ html.rooms-on, html.rooms-on body { overscroll-behavior: none; }
       const bad = fs.files.filter((f) => f.err).length;
       $("fileMsg").textContent = bad ? "有 " + bad + " 個檔案不能上傳：移除後才能繼續" : "";
       $("fileMsg").className = "msg" + (bad ? " ng" : "");
-      can = fs.files.length > 0 && !bad;
+      can = fs.files.length > 0 && !bad && !fs.files.some((f) => f.splitting || (SPLITTABLE[f.ext] && !f.part)); // v6.9 還在讀長度、切段
     } else {
       const m = fileMeeting();
       const total = fs.files.reduce((s, f) => s + (f.dur || 0), 0);
       const sum = $("fileSummary"); sum.textContent = "";
       const nameP = el("p"); nameP.append(el("b", "", m.name)); // v6.8：原本 el("p","",元素) 會顯示成「[object HTMLElement]」
       sum.append(nameP, el("p", "", ymd(m.start) + " " + HM(m.start)),
-        el("p", "", fs.files.length + " 個檔" + (total ? "，共 " + mmss(total) : "")),
+        el("p", "", fs.files.length + " 段" + (total ? "，共 " + mmss(total) : "")),
         el("p", "", m.memberIds ? "與會：" + fileNames() : typeof fs.sel.guests === "number" && fs.sel.guests > 0 ? "與會 " + fs.sel.guests + " 人（依日曆）" : "與會：依日曆"));
       // v5.2：上傳開始後只放一個大狀態（能不能關掉）；每個檔的上傳名稱、狀態在診斷資訊
       const started = fs.busy || !!fs.result;
